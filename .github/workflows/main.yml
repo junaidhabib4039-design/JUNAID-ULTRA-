@@ -1,129 +1,394 @@
 
-name: Build JUNAID AI APK
+package com.junaid.ai
 
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-      - master
+import android.content.Intent
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
 
-jobs:
-  build:
-    name: Build Android APK
-    runs-on: ubuntu-latest
+private val Dark = Color(0xFF07110D)
+private val CardGreen = Color(0xFF10251C)
+private val Accent = Color(0xFF16C784)
+private val TextWhite = Color(0xFFFFFFFF)
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            JunaidAI()
+        }
+    }
+}
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
+data class Message(
+    val text: String,
+    val user: Boolean
+)
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+@Composable
+fun JunaidAI() {
+    val context = LocalContext.current
+    val prefs = remember {
+        context.getSharedPreferences("junaid_settings", 0)
+    }
 
-      - name: Install Android SDK
-        shell: bash
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+    var apiKey by remember {
+        mutableStateOf(prefs.getString("api_key", "") ?: "")
+    }
 
-          SDKMANAGER=$(find "$SDK_ROOT" -type f \
-            -name sdkmanager 2>/dev/null | head -n 1)
+    var input by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
 
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: SDK Manager not found"
-            exit 1
-          fi
+    val messages = remember {
+        mutableStateListOf(
+            Message("Assalamualaikum! Main JUNAID AI hoon. Kaise madad karun?", false)
+        )
+    }
 
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+    val scope = rememberCoroutineScope()
 
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses || true
+    val voiceLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val speech = result.data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
 
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+        if (!speech.isNullOrBlank()) {
+            input = speech
+        }
+    }
 
-      - name: Extract Android Project ZIP
-        shell: bash
-        run: |
-          ZIP_FILE="$GITHUB_WORKSPACE/JUNAID_AI_Android_Project.zip"
+    fun startVoice() {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            error = "Speech recognition available nahi hai."
+            return
+        }
 
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "Searching for project ZIP..."
-            ZIP_FILE=$(find . -maxdepth 3 -name '*.zip' \
-              -not -path './.git/*' | head -n 1)
-          fi
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+        }
 
-          if [ -z "$ZIP_FILE" ] || [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP not found"
-            exit 1
-          fi
+        voiceLauncher.launch(intent)
+    }
 
-          mkdir -p android-project
-          unzip -q "$ZIP_FILE" -d android-project
+    fun sendMessage() {
+        val question = input.trim()
 
-          echo "ZIP extracted successfully"
-          find android-project -maxdepth 3 -type f | head -60
+        if (question.isEmpty() || loading) return
 
-      - name: Find Android Project
-        id: project
-        shell: bash
-        run: |
-          SETTINGS=$(find android-project -type f \
-            \( -name settings.gradle \
-            -o -name settings.gradle.kts \) \
-            -not -path '*/.gradle/*' | head -n 1)
+        if (apiKey.isBlank()) {
+            settings = true
+            error = "Pehle Gemini API key add karein."
+            return
+        }
 
-          if [ -z "$SETTINGS" ]; then
-            echo "ERROR: Gradle settings file not found in ZIP"
-            exit 1
-          fi
+        messages.add(Message(question, true))
+        input = ""
+        loading = true
+        error = ""
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
+        scope.launch {
+            val response = withContext(Dispatchers.IO) {
+                getGeminiResponse(apiKey, question)
+            }
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] &&
-             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "ERROR: Android app module not found"
-            exit 1
-          fi
+            messages.add(Message(response, false))
+            loading = false
+        }
+    }
 
-          echo "Project directory: $PROJECT_DIR"
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            background = Dark,
+            surface = CardGreen,
+            primary = Accent
+        )
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Dark
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "JUNAID AI",
+                            color = Accent,
+                            fontSize = 27.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Your Personal AI Assistant",
+                            color = TextWhite.copy(alpha = 0.6f),
+                            fontSize = 12.sp
+                        )
+                    }
 
-      - name: Build Debug APK
-        run: |
-          gradle -p "${{ steps.project.outputs.dir }}" \
-            assembleDebug --stacktrace
+                    IconButton(onClick = { settings = true }) {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = Accent
+                        )
+                    }
+                }
 
-      - name: Prepare APK
-        shell: bash
-        run: |
-          mkdir -p output
+                Spacer(Modifier.height(20.dp))
 
-          APK=$(find "${{ steps.project.outputs.dir }}" \
-            -type f -path '*/build/outputs/apk/debug/*.apk' \
-            | head -n 1)
+                Text(
+                    "AI CHAT  •  LIVE VOICE",
+                    color = Accent,
+                    fontSize = 12.sp
+                )
 
-          if [ -z "$APK" ]; then
-            echo "ERROR: APK not generated"
-            exit 1
-          fi
+                Spacer(Modifier.height(12.dp))
 
-          cp "$APK" output/JUNAID-AI.apk
-          ls -lh output/JUNAID-AI.apk
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(messages) { message ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement =
+                                if (message.user) Arrangement.End
+                                else Arrangement.Start
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(max = 300.dp)
+                                    .background(
+                                        if (message.user)
+                                            Color(0xFF155A3C)
+                                        else CardGreen,
+                                        RoundedCornerShape(18.dp)
+                                    )
+                                    .padding(14.dp)
+                            ) {
+                                Text(
+                                    message.text,
+                                    color = TextWhite,
+                                    fontSize = 15.sp
+                                )
+                            }
+                        }
+                    }
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: JUNAID-AI-APK
-          path: output/JUNAID-AI.apk
-          if-no-files-found: error
-          
+                    if (loading) {
+                        item {
+                            Text(
+                                "JUNAID AI is thinking...",
+                                color = Accent
+                            )
+                        }
+                    }
+                }
+
+                if (error.isNotBlank()) {
+                    Text(
+                        error,
+                        color = Color.Red,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            CardGreen,
+                            RoundedCornerShape(25.dp)
+                        )
+                        .padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = {
+                            Text("Message JUNAID AI...")
+                        },
+                        singleLine = true
+                    )
+
+                    IconButton(onClick = { startVoice() }) {
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = "Voice",
+                            tint = Accent
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { sendMessage() },
+                        enabled = !loading
+                    ) {
+                        Icon(
+                            Icons.Default.Send,
+                            contentDescription = "Send",
+                            tint = Accent
+                        )
+                    }
+                }
+            }
+        }
+
+        if (settings) {
+            AlertDialog(
+                onDismissRequest = { settings = false },
+                title = {
+                    Text("JUNAID AI Settings")
+                },
+                text = {
+                    Column {
+                        Text("Google Gemini API Key")
+                        Spacer(Modifier.height(8.dp))
+
+                        OutlinedTextField(
+                            value = apiKey,
+                            onValueChange = { apiKey = it },
+                            placeholder = {
+                                Text("Paste API key")
+                            },
+                            singleLine = true
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            prefs.edit()
+                                .putString("api_key", apiKey.trim())
+                                .apply()
+                            settings = false
+                            error = ""
+                        }
+                    ) {
+                        Text("SAVE", color = Accent)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { settings = false }) {
+                        Text("CANCEL")
+                    }
+                }
+            )
+        }
+    }
+}
+
+private fun getGeminiResponse(
+    key: String,
+    question: String
+): String {
+    return try {
+        val url = URL(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$key"
+        )
+
+        val connection =
+            url.openConnection() as HttpURLConnection
+
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 20000
+        connection.readTimeout = 30000
+        connection.doOutput = true
+        connection.setRequestProperty(
+            "Content-Type",
+            "application/json"
+        )
+
+        val body = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put("text", question)
+                        )
+                    )
+                )
+            )
+        }
+
+        connection.outputStream.use {
+            it.write(body.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        val code = connection.responseCode
+
+        val stream = if (code in 200..299) {
+            connection.inputStream
+        } else {
+            connection.errorStream
+        }
+
+        val result = stream.bufferedReader().use {
+            it.readText()
+        }
+
+        connection.disconnect()
+
+        if (code !in 200..299) {
+            return "Gemini API error ($code): $result"
+        }
+
+        JSONObject(result)
+            .optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?.optJSONObject(0)
+            ?.optString("text")
+            ?: "No response received."
+
+    } catch (e: Exception) {
+        "Connection error: ${e.message}"
+    }
+}
